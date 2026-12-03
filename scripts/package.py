@@ -12,7 +12,9 @@ Output: build/agent.zip
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -62,6 +64,9 @@ def build() -> None:
         ]
     )
 
+    _fix_bin_scripts(DEPS_DIR)
+    os.chmod(AGENT_DIR / "main.py", 0o755)
+
     print(f"Writing {OUTPUT_ZIP}")
     with zipfile.ZipFile(OUTPUT_ZIP, "w", zipfile.ZIP_DEFLATED) as zf:
         # Layer 1: dependencies
@@ -80,6 +85,33 @@ def build() -> None:
     print(f"Done: {OUTPUT_ZIP} ({size_mb:.1f} MB compressed)")
     if size_mb > 250:
         print("WARNING: zip is larger than 250 MB, AgentCore may reject it.", file=sys.stderr)
+
+
+def _fix_bin_scripts(deps_dir: Path) -> None:
+    """Make console scripts portable inside the AgentCore sandbox.
+
+    `uv pip install --target` rewrites the shebang of every script in bin/ to the
+    absolute interpreter path of the installing machine, which does not exist on
+    AgentCore. Replace it with a portable shebang and ensure it is executable.
+    """
+    bin_dir = deps_dir / "bin"
+    if not bin_dir.is_dir():
+        return
+
+    for entry in bin_dir.iterdir():
+        if not entry.is_file():
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        if not text.startswith("#!"):
+            continue
+        first_line, _, rest = text.partition("\n")
+        if "python" not in first_line.lower():
+            continue
+        entry.write_text("#!/usr/bin/env python3\n" + rest, encoding="utf-8")
+        entry.chmod(entry.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _skip(path: Path) -> bool:

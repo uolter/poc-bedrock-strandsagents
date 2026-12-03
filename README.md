@@ -6,7 +6,7 @@ A deliberately small chatbot:
 - **Agent framework:** [Strands Agents](https://strandsagents.com/) (Python)
 - **Hosting:** Amazon Bedrock AgentCore Runtime (direct code deployment, no Docker)
 - **Infrastructure:** Terraform
-- **Region:** `eu-west-1` (Milan)
+- **Region:** `eu-west-1` (Ireland)
 - **Interface:** terminal REPL (`chat.py`)
 
 > **Why isn't Gemini on Bedrock?**
@@ -34,13 +34,76 @@ Terraform creates:
 | `aws_s3_bucket` + versioning | Stores `build/agent.zip`; new versions roll the runtime |
 | `aws_ssm_parameter` (SecureString) | Gemini API key, read at runtime |
 | `aws_iam_role` / policy | S3 read, SSM read, KMS decrypt, CloudWatch Logs |
+| `aws_cloudwatch_log_group` | Agent logs; spans go to `aws/spans` via Transaction Search |
+| `aws_cloudwatch_dashboard` | Custom metrics, runtime latency, evaluation scores |
+| `aws_cloudwatch_metric_alarm` | Error burst and Helpfulness quality gates |
+| `aws_bedrockagentcore_online_evaluation_config` | Scores every completed session continuously |
+
+## Observability and evaluation
+
+The agent runs as `opentelemetry-instrument main.py`, so ADOT configures traces and
+metrics before the code starts. Strands emits GenAI spans for prompts, model calls and
+the event loop; `agent/main.py` adds custom metrics:
+
+| Metric (namespace `bedrock-agentcore`) | Meaning |
+|---|---|
+| `chatbot.requests` | Successful chat requests |
+| `chatbot.errors` | Failed requests, by `error.type` |
+| `chatbot.request.duration` | End-to-end agent handling time (ms, histogram) |
+| `chatbot.tokens` | Input/output tokens consumed |
+| `chatbot.turns` | Strands event-loop cycles per request |
+| `chatbot.response.characters` | Answer length (histogram) |
+
+AgentCore also vends platform metrics under `AWS/Bedrock-AgentCore` (latency, errors,
+sessions, CPU/memory).
+
+**Continuous evaluation** uses AgentCore Online Evaluation, not the classic Bedrock
+job-based evaluations. It reads the agent's OTel spans from CloudWatch, runs built-in
+LLM-as-a-judge evaluators (`Helpfulness`, `Correctness`, `Coherence`,
+`InstructionFollowing`, `GoalSuccessRate`), and publishes scores to the
+`Bedrock-AgentCore/Evaluations` namespace. Sampling is 100%.
+
+Important semantics: online evaluation scores **sessions**, not individual tokens. A
+session is scored after `evaluation_session_timeout_minutes` (default 5) of inactivity,
+so expect scores a few minutes after a conversation ends. "Every response" therefore
+means every completed session, which is the finest granularity the service exposes.
+
+Where to look:
+
+```bash
+terraform -chdir=terraform output dashboard_name
+terraform -chdir=terraform output evaluation_results_log_group
+# CloudWatch > Dashboards, or AgentCore > Observability > Evaluations
+```
+
+Evaluation results are also queryable with CloudWatch Logs Insights:
+
+```
+fields @timestamp, `attributes.gen_ai.evaluation.name` as evaluator,
+       `attributes.gen_ai.evaluation.score.value` as score,
+       `attributes.session.id` as session
+| sort @timestamp desc
+| limit 50
+```
+
+### One-time account setup
+
+Online evaluation and GenAI observability require CloudWatch **Transaction Search**.
+There is no native Terraform resource for it, so `terraform/observability.tf` creates
+the required X-Ray resource policy and then runs the AWS CLI (`update-trace-segment-destination`
+and `update-indexing-rule`) through a `terraform_data` provisioner. This needs the
+`aws` CLI on the machine running `terraform apply`, and it is account-wide.
+
+Set `enable_transaction_search = false` if the account already has Transaction Search
+enabled and you cannot change it.
 
 ## Prerequisites
 
 - Terraform >= 1.6
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/)
 - `pip install -r requirements-dev.txt` (boto3, for `chat.py`)
-- AWS credentials for `eu-west-1` (AgentCore Runtime is available there)
+- AWS CLI v2 configured for `eu-west-1` (used once to enable Transaction Search)
+- AWS credentials for `eu-west-1` (AgentCore Runtime, Observability and Evaluations are available there)
 - A Google AI Studio API key: <https://aistudio.google.com/apikey>
 
 The local caller needs `bedrock-agentcore:InvokeAgentRuntime` on the runtime ARN.
@@ -60,7 +123,7 @@ make apply
 
 # 4. Set the real Gemini key out-of-band (Terraform ignores changes to this value)
 aws ssm put-parameter \
-  --region eu-south-1 \
+  --region eu-west-1 \
   --name /chatbot/gemini-api-key \
   --type SecureString \
   --value "AIza..." \
@@ -93,11 +156,11 @@ The LLM key only changes when the SSM parameter changes.
 ## Layout
 
 ```
-agent/main.py          AgentCore entrypoint + Strands/Gemini wiring
-agent/requirements.txt Runtime dependencies (pinned)
+agent/main.py          AgentCore entrypoint + Strands/Gemini wiring + custom metrics
+agent/requirements.txt Runtime dependencies (pinned, includes ADOT)
 scripts/package.py     Builds build/agent.zip for ARM64
 chat.py                Terminal client (SigV4 invoke)
-terraform/             All infrastructure
+terraform/             All infrastructure (main.tf, observability.tf, evaluation.tf)
 ```
 
 ## How the agent works
@@ -122,6 +185,14 @@ curl -s -X POST localhost:8080/invocations \
   -H 'Content-Type: application/json' -d '{"prompt":"hello"}'
 ```
 
+To see the telemetry locally, run it the same way AgentCore does (requires the
+runtime dependencies installed in the active environment):
+
+```bash
+OTEL_TRACES_EXPORTER=console OTEL_METRICS_EXPORTER=none \
+GEMINI_API_KEY="AIza..." opentelemetry-instrument agent/main.py
+```
+
 ## Teardown
 
 ```bash
@@ -133,8 +204,12 @@ The S3 bucket is created with `force_destroy = true` so teardown works in one st
 ## Cost
 
 You pay for AgentCore Runtime usage while sessions are active (see `lifecycle_configuration`:
-15 min idle / 1 h max) plus Gemini API tokens. The S3 bucket and SSM parameter are negligible.
-Lower `idle_runtime_session_timeout` in `terraform/main.tf` for a cheaper demo.
+15 min idle / 1 h max) plus Gemini API tokens. Observability adds CloudWatch Logs and
+trace ingestion; online evaluation adds judge-model tokens for each scored session.
+For a POC all of these are small, but evaluation is not free: with 100% sampling every
+completed session is judged by a Bedrock model. Lower `evaluation_sampling_percentage`
+or set `enable_online_evaluation = false` to turn it off. Lower
+`idle_runtime_session_timeout` in `terraform/main.tf` for a cheaper demo.
 
 ## Known limitations (intentional, this is a POC)
 

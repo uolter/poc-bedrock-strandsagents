@@ -2,6 +2,7 @@ data "aws_caller_identity" "current" {}
 
 locals {
   agent_runtime_name = "${var.name_prefix}_${var.environment}"
+  agent_service_name = "${local.agent_runtime_name}.DEFAULT"
   artifact_key       = "agent/agent.zip"
 
   artifact_bucket = substr(
@@ -53,7 +54,9 @@ resource "aws_s3_object" "agent_code" {
   bucket = aws_s3_bucket.artifacts.id
   key    = local.artifact_key
   source = "${path.module}/../build/agent.zip"
-  etag   = filemd5("${path.module}/../build/agent.zip")
+  # S3 ETags for large multipart uploads are not the local file MD5, so use
+  # source_hash to detect a changed zip and trigger a runtime rollout.
+  source_hash = filemd5("${path.module}/../build/agent.zip")
 
   depends_on = [aws_s3_bucket_versioning.artifacts]
 }
@@ -131,9 +134,35 @@ data "aws_iam_policy_document" "runtime_permissions" {
       "logs:CreateLogStream",
       "logs:PutLogEvents",
       "logs:DescribeLogStreams",
+      "logs:DescribeLogGroups",
     ]
     resources = ["arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:*"]
   }
+
+  # ADOT exports traces to X-Ray and metrics via Embedded Metric Format.
+  statement {
+    effect = "Allow"
+    actions = [
+      "xray:PutTraceSegments",
+      "xray:PutTelemetryRecords",
+      "xray:GetSamplingRules",
+      "xray:GetSamplingTargets",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    effect    = "Allow"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = ["bedrock-agentcore"]
+    }
+  }
+
 }
 
 resource "aws_iam_role_policy" "runtime" {
@@ -153,7 +182,8 @@ resource "aws_bedrockagentcore_agent_runtime" "chatbot" {
 
   agent_runtime_artifact {
     code_configuration {
-      entry_point = ["main.py"]
+      # opentelemetry-instrument bootstraps ADOT (traces + metrics) before main.py runs.
+      entry_point = ["opentelemetry-instrument", "main.py"]
       runtime     = "PYTHON_3_13"
 
       code {
@@ -171,6 +201,10 @@ resource "aws_bedrockagentcore_agent_runtime" "chatbot" {
     SYSTEM_PROMPT        = var.system_prompt
     GEMINI_API_KEY_PARAM = aws_ssm_parameter.gemini_api_key.name
     LOG_LEVEL            = "INFO"
+
+    # OpenTelemetry / AgentCore observability
+    AGENT_OBSERVABILITY_ENABLED        = "true"
+    UNIFIED_TRACES_DESTINATION_ENABLED = "true"
   }
 
   # PUBLIC is required: the agent calls Google's Gemini API over the internet.
