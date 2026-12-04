@@ -53,6 +53,15 @@ the event loop; `agent/main.py` adds custom metrics:
 | `chatbot.tokens` | Input/output tokens consumed |
 | `chatbot.turns` | Strands event-loop cycles per request |
 | `chatbot.response.characters` | Answer length (histogram) |
+| `chatbot.tool.calls` | Tool invocations by tool and outcome |
+| `chatbot.tool.duration` | Tool execution time (ms, histogram) |
+
+The first tool is `web_search`: a Strands function tool backed by Gemini's native
+Google Search grounding. It returns a concise answer and source URLs. Each call emits
+an OTel span named `tool.web_search` with provider, outcome, duration, and source count;
+raw query text is not added as a custom span attribute. Search queries are still sent to
+Google, and Strands' regular GenAI traces may contain conversation/tool content. Search
+uses the same Gemini API key and is subject to that Google project’s grounding quota and billing.
 
 AgentCore also vends platform metrics under `AWS/Bedrock-AgentCore` (latency, errors,
 sessions, CPU/memory).

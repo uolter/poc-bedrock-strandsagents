@@ -1,3 +1,4 @@
 bedrock-agentcore==1.30.0
 strands-agents[gemini]==1.68.0
+google-genai==2.34.0
 aws-opentelemetry-distro>=0.18.0,<1.0.0
