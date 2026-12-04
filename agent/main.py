@@ -1,16 +1,25 @@
+#!/usr/bin/env python3
 """Minimal Strands chatbot served by Amazon Bedrock AgentCore Runtime.
 
 The LLM is Gemini (called directly at Google's API), while AWS hosts the agent and
 handles scaling, sessions and invocation. The Gemini key is read from SSM Parameter
 Store at runtime, so it never lives in the deployment package or in environment variables.
+
+Telemetry: this module emits OpenTelemetry traces (through Strands + ADOT
+auto-instrumentation) and custom metrics. The task runs as
+`opentelemetry-instrument main.py`, so ADOT configures the global tracer/meter
+providers before this module is imported.
 """
 
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from opentelemetry import baggage, metrics
+from opentelemetry.context import attach, detach
 from strands import Agent
 from strands.models.gemini import GeminiModel
 
@@ -26,6 +35,21 @@ REGION = os.environ.get("AWS_REGION", "eu-west-1")
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "32"))
 
 app = BedrockAgentCoreApp()
+
+# ---------------------------------------------------------------------------
+# Custom OpenTelemetry metrics (exported to CloudWatch EMF by ADOT)
+# ---------------------------------------------------------------------------
+_meter = metrics.get_meter("chatbot")
+_requests = _meter.create_counter("chatbot.requests", description="Chat requests handled")
+_errors = _meter.create_counter("chatbot.errors", description="Failed chat requests")
+_duration = _meter.create_histogram(
+    "chatbot.request.duration", unit="ms", description="End-to-end handling time"
+)
+_tokens = _meter.create_counter("chatbot.tokens", description="Tokens consumed")
+_turns = _meter.create_counter("chatbot.turns", description="Agent event-loop cycles per request")
+_response_chars = _meter.create_histogram(
+    "chatbot.response.characters", unit="char", description="Answer length in characters"
+)
 
 _api_key: str | None = None
 _api_key_lock = threading.Lock()
@@ -85,17 +109,44 @@ def get_agent(session_id: str) -> Agent:
 def invoke(payload, context):
     prompt = (payload or {}).get("prompt", "").strip()
     if not prompt:
+        _errors.add(1, {"chatbot.model": MODEL_ID, "error.type": "EmptyPrompt"})
         return {"error": "Missing 'prompt' in payload"}
 
     session_id = getattr(context, "session_id", None) or "default"
     agent = get_agent(session_id)
+    metric_attrs = {"chatbot.model": MODEL_ID}
 
+    # Correlate every span in this request with the AgentCore runtime session.
+    token = attach(baggage.set_baggage("session.id", session_id))
+    started = time.perf_counter()
     try:
         result = agent(prompt)
-        return {"response": str(result), "session_id": session_id}
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        text = str(result)
+
+        usage = getattr(result.metrics, "accumulated_usage", None) or {}
+        _requests.add(1, metric_attrs)
+        _duration.record(elapsed_ms, metric_attrs)
+        _tokens.add(
+            int(usage.get("inputTokens") or 0), {**metric_attrs, "chatbot.token_type": "input"}
+        )
+        _tokens.add(
+            int(usage.get("outputTokens") or 0), {**metric_attrs, "chatbot.token_type": "output"}
+        )
+        _turns.add(int(getattr(result.metrics, "cycle_count", 0) or 1), metric_attrs)
+        _response_chars.record(len(text), metric_attrs)
+
+        return {
+            "response": text,
+            "session_id": session_id,
+            "duration_ms": round(elapsed_ms, 1),
+        }
     except Exception as exc:  # surface a clean error to the client
+        _errors.add(1, {**metric_attrs, "error.type": type(exc).__name__})
         log.exception("Agent invocation failed")
         return {"error": f"{type(exc).__name__}: {exc}", "session_id": session_id}
+    finally:
+        detach(token)
 
 
 if __name__ == "__main__":
